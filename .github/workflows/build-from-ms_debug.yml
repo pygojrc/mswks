@@ -118,11 +118,24 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # 对 GitHub API 的临时 503/429 做指数退避重试
+          retry() {
+            local n=0 max=6 delay=15
+            until "$@"; do
+              n=$((n + 1))
+              if [ "$n" -ge "$max" ]; then
+                echo "重试 $max 次仍失败"; return 1
+              fi
+              echo "命令失败（可能为 GitHub API 临时 503/429），第 $n 次重试，等待 ${delay}s..."
+              sleep "$delay"
+              delay=$((delay * 2))
+            done
+          }
           TAG="${{ inputs.release_tag }}"
           FILES=(artifacts/*/*)
-          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$TAG" --repo "${{ github.repository }}" "${FILES[@]}" --clobber
+          if retry gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            retry gh release upload "$TAG" --repo "${{ github.repository }}" "${FILES[@]}" --clobber
           else
-            gh release create "$TAG" --repo "${{ github.repository }}" \
+            retry gh release create "$TAG" --repo "${{ github.repository }}" \
               --title "Frida $TAG (from ms_debug)" "${FILES[@]}"
           fi
