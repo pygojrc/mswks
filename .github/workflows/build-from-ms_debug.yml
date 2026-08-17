@@ -114,10 +114,15 @@ jobs:
           path: artifacts
 
       - name: 发布到本仓库 releases（版本号使用 frida 官方版本号）
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.release_tag }}
-          name: Frida ${{ inputs.release_tag }} (from ms_debug)
-          files: artifacts/**/*
+        # 直接用预装的 gh CLI 通过 API 发布，避免下载第三方 action 归档（曾因 codeload 限流失败）
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          FILES=(artifacts/*/*)
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "${{ github.repository }}" "${FILES[@]}" --clobber
+          else
+            gh release create "$TAG" --repo "${{ github.repository }}" \
+              --title "Frida $TAG (from ms_debug)" "${FILES[@]}"
+          fi
