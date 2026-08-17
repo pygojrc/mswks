@@ -1,0 +1,123 @@
+name: build-from-ms_debug
+
+# 仅手动触发：从 pygojrc/ms_debug 拉取已打补丁的 frida 源码，构建 android 双架构产物，
+# 发布到本仓库（mswks）自己的 releases。源码访问使用仓库 secret MS_DEBUG_READ（对 ms_debug 只读）。
+on:
+  workflow_dispatch:
+    inputs:
+      ms_debug_ref:
+        description: 要构建的 ms_debug 分支 / 标签 / commit
+        required: false
+        default: "17.15.3"
+      release_tag:
+        description: 发布到本仓库 releases 的标签名
+        required: false
+        default: "17.15.3"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # frida 官方交叉编译环境，自带 valac/meson/ninja/go/gcc/pkg-config/git 等。
+    container: ghcr.io/frida/x-tools-linux-x86_64:latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    steps:
+      - name: 从 ms_debug 拉取源码（使用 MS_DEBUG_READ 只读令牌）
+        shell: bash
+        env:
+          MS_DEBUG_READ: ${{ secrets.MS_DEBUG_READ }}
+        run: |
+          git clone --depth 1 --branch "${{ inputs.ms_debug_ref }}" \
+            "https://${MS_DEBUG_READ}@github.com/pygojrc/ms_debug.git" ms_debug
+          # 克隆后去掉 remote 中的令牌，避免残留在 .git/config
+          git -C ms_debug remote set-url origin https://github.com/pygojrc/ms_debug.git
+
+      - name: Set up NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r29
+          add-to-path: false
+
+      - name: Cache frida deps (SDK/toolchain)
+        uses: actions/cache@v4
+        with:
+          path: ms_debug/frida/deps
+          key: frida-deps-android-${{ matrix.arch }}-${{ inputs.ms_debug_ref }}
+
+      - name: Inject frida version (vendored 树无 .git，frida_version.py 需要 tag)
+        working-directory: ms_debug/frida
+        shell: bash
+        run: |
+          git init -q
+          git -c user.email=ci@ci -c user.name=ci commit --allow-empty -qm "${{ inputs.ms_debug_ref }}"
+          git tag "${{ inputs.ms_debug_ref }}"
+          echo "frida_version=$(python3 releng/frida_version.py)"
+
+      - name: Configure (自动从 frida 公共 S3 拉取 prebuilt SDK/toolchain)
+        working-directory: ms_debug/frida
+        shell: bash
+        run: ./configure --host=android-${{ matrix.arch }} --prefix="$PWD/install"
+        env:
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+
+      - name: 修补 SDK 内 glib 线程名（对应 MyFrida patch 002 / 003）
+        working-directory: ms_debug/frida
+        shell: bash
+        run: |
+          SDK_LIB="deps/sdk-android-${{ matrix.arch }}/lib"
+          if [ -f "$SDK_LIB/libglib-2.0.a" ]; then
+            python3 scripts/修补_ms线程名.py "$SDK_LIB/libglib-2.0.a" "$SDK_LIB/libgio-2.0.a"
+          else
+            echo "未找到 libglib-2.0.a，跳过线程名修补（不影响构建）"
+          fi
+
+      - name: Build targets
+        working-directory: ms_debug/frida
+        shell: bash
+        # frida 的 compat bundle 自定义目标会再次调用 meson，需要 ANDROID_NDK_ROOT
+        env:
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: make frida-server frida-gadget frida-code-inject frida-so-inject
+
+      - name: Collect artifacts
+        shell: bash
+        run: |
+          mkdir -p out/android-${{ matrix.arch }}
+          find ms_debug/frida/build -name frida-server -type f -exec cp -f {} out/android-${{ matrix.arch }}/ms_server.android-${{ matrix.arch }} \;
+          find ms_debug/frida/build -name 'frida-gadget.so' -type f -exec cp -f {} out/android-${{ matrix.arch }}/gadget.so.android-${{ matrix.arch }} \;
+          find ms_debug/frida/build -name frida-code-inject -type f -exec cp -f {} out/android-${{ matrix.arch }}/frida-code-inject.android-${{ matrix.arch }} \;
+          find ms_debug/frida/build -name frida-so-inject -type f -exec cp -f {} out/android-${{ matrix.arch }}/frida-so-inject.android-${{ matrix.arch }} \;
+          echo "=== 收集产物 ==="; ls -la out/android-${{ matrix.arch }}/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-${{ matrix.arch }}
+          path: out/android-${{ matrix.arch }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: 发布到本仓库 releases（版本号使用 frida 官方版本号）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: Frida ${{ inputs.release_tag }} (from ms_debug)
+          files: artifacts/**/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
